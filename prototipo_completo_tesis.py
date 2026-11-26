@@ -113,7 +113,7 @@ def get_local_ip(target_hint=None):
     return '127.0.0.1'
 
 # ==============================================================================
-# 1. PUENTE DE VIDEO RTP H.264 (ZERO-LATENCY + BOOTSTRAP DETERMINISTA)
+# 1. PUENTE DE VIDEO RTP H.264 (ZERO-LATENCY SIN IMAGEN RESIDUAL)
 # ==============================================================================
 class RTPVideoBridge:
     def __init__(self, in_port=5600, out_port=5601):
@@ -125,39 +125,14 @@ class RTPVideoBridge:
         self.packet_count = 0
         self.slice_count = 0
         self.first_real_idr_received = False
+        self.allow_non_idr = False
 
         self.sps = b'\x00\x00\x00\x01\x67\x64\x00\x32\xac\x4d\x00\xcc\x04\x4f\x3c\xb3\x50\x10\x10\x14\x00\x00\x03\x00\x04\x00\x00\x03\x00\xc8\x3c\x70\xca\x80'
         self.pps = b'\x00\x00\x00\x01\x68\xee\x3c\xb0'
 
-        # Cargar secuencia de arranque determinista (SPS + PPS + IDR keyframe inicial)
-        self.bootstrap_nals = []
-        candidates = [
-            "test_seg.h264",
-            os.path.join(os.path.dirname(__file__), "test_seg.h264"),
-            os.path.join(os.path.dirname(__file__), "Air2S_MAVSDK", "test_seg.h264"),
-            os.path.join(os.path.dirname(__file__), "..", "test_seg.h264"),
-            "test_raw.h264",
-            os.path.join(os.path.dirname(__file__), "test_raw.h264"),
-            os.path.join(os.path.dirname(__file__), "Air2S_MAVSDK", "test_raw.h264")
-        ]
-        for c in candidates:
-            if os.path.exists(c):
-                try:
-                    with open(c, 'rb') as f:
-                        raw = f.read()
-                    if "test_raw" in c and len(raw) >= 28052:
-                        raw = raw[23016:28052]
-                    nal_indices = [m.start() for m in re.finditer(b'\x00\x00\x00\x01', raw)]
-                    for i, idx in enumerate(nal_indices):
-                        next_idx = nal_indices[i+1] if i+1 < len(nal_indices) else len(raw)
-                        self.bootstrap_nals.append(raw[idx:next_idx])
-                    if len(self.bootstrap_nals) > 0:
-                        break
-                except Exception:
-                    pass
-
-        if not self.bootstrap_nals:
-            self.bootstrap_nals = [self.sps, self.pps]
+        # No cargar clips/imágenes antiguas de disco (evita fantasmas residuales al iniciar);
+        # se rellena dinámicamente con el primer keyframe IDR real del DJI Air 2S.
+        self.bootstrap_nals = [self.sps, self.pps]
 
         self.s_out = socket.socket(socket.AF_INET, socket.SOCK_DGRAM)
         try:
@@ -172,13 +147,13 @@ class RTPVideoBridge:
         self.boot_running = True
         def loop():
             while self.boot_running:
-                for n in self.bootstrap_nals:
+                for n in list(self.bootstrap_nals):
                     try:
                         self.s_out.sendto(n, ('127.0.0.1', self.out_port))
                     except Exception:
                         pass
-                    time.sleep(0.001)
-                time.sleep(0.04)
+                    time.sleep(0.002)
+                time.sleep(0.05)
         self.boot_thread = threading.Thread(target=loop, daemon=True)
         self.boot_thread.start()
 
@@ -211,7 +186,6 @@ class RTPVideoBridge:
                 if len(data) <= 12:
                     continue
 
-                seq = struct.unpack('!H', data[2:4])[0]
                 payload = data[12:]
                 nal_type = payload[0] & 0x1F
 
@@ -237,10 +211,17 @@ class RTPVideoBridge:
 
                     if end and in_fua:
                         if len(fu_buf) > 1:
+                            pkt = b'\x00\x00\x00\x01' + bytes(fu_buf)
                             if inner_type == 5:
+                                if not self.first_real_idr_received:
+                                    self.bootstrap_nals = [self.sps, self.pps, pkt]
+                                    self.first_real_idr_received = True
                                 self.s_out.sendto(self.sps, ('127.0.0.1', self.out_port))
                                 self.s_out.sendto(self.pps, ('127.0.0.1', self.out_port))
-                            pkt = b'\x00\x00\x00\x01' + bytes(fu_buf)
+                            elif not self.first_real_idr_received and not self.allow_non_idr:
+                                fu_buf = bytearray()
+                                in_fua = False
+                                continue
                             try:
                                 self.s_out.sendto(pkt, ('127.0.0.1', self.out_port))
                                 self.slice_count += 1
@@ -249,12 +230,17 @@ class RTPVideoBridge:
                         fu_buf = bytearray()
                         in_fua = False
                 elif nal_type == 5:
+                    pkt = b'\x00\x00\x00\x01' + payload
+                    if not self.first_real_idr_received:
+                        self.bootstrap_nals = [self.sps, self.pps, pkt]
+                        self.first_real_idr_received = True
                     self.s_out.sendto(self.sps, ('127.0.0.1', self.out_port))
                     self.s_out.sendto(self.pps, ('127.0.0.1', self.out_port))
-                    pkt = b'\x00\x00\x00\x01' + payload
                     self.s_out.sendto(pkt, ('127.0.0.1', self.out_port))
                     self.slice_count += 1
                 elif nal_type in (1, 6):
+                    if not self.first_real_idr_received and not self.allow_non_idr:
+                        continue
                     pkt = b'\x00\x00\x00\x01' + payload
                     self.s_out.sendto(pkt, ('127.0.0.1', self.out_port))
                     self.slice_count += 1
@@ -1052,6 +1038,241 @@ class RobustTargetTracker:
             self.last_box = None
             return None, 0.0, 0.0
 
+
+def detect_thin_wire_rgb(frame_bgr, depth_norm=None, human_bbox=None):
+    """
+    Detector simétrico multiescala en RGB+croma (~10 ms) para objetos delgados (< 1 cm)
+    como cables o ramas, tanto a media distancia (40-80 cm) como muy cerca (10-30 cm)
+    e incluso cables de color sobre ropa oscura. Rechaza cúmulos lejanos (sillas/mallas),
+    aberturas rectas de estantes/puertas, pliegues de ropa y celulares de lado.
+    """
+    hf, wf = frame_bgr.shape[:2]
+    sw, sh = max(240, wf // 2), max(135, hf // 2)
+    small = cv2.resize(frame_bgr, (sw, sh), interpolation=cv2.INTER_AREA)
+    gray = cv2.cvtColor(small, cv2.COLOR_BGR2GRAY)
+    blur = cv2.GaussianBlur(small, (3, 3), 0)
+    gray_s = cv2.cvtColor(blur, cv2.COLOR_BGR2GRAY).astype(np.int16)
+
+    # Canales oponentes de color (R-G, Y-B) para detectar cables de color (azul/rojo/etc.) a 10 cm sobre ropa oscura
+    b16, g16, r16 = cv2.split(blur.astype(np.int16))
+    c_rg = r16 - g16
+    c_yb = (b16 * 2 - r16 - g16) >> 1
+
+    sym_dark = np.zeros_like(gray_s)
+    sym_light = np.zeros_like(gray_s)
+    sym_chr = np.zeros_like(gray_s)
+    wide_hit = np.zeros_like(gray_s, dtype=bool)
+
+    for d in (3, 5, 7):
+        lh = np.roll(gray_s, d, axis=1)
+        rh = np.roll(gray_s, -d, axis=1)
+        uv = np.roll(gray_s, d, axis=0)
+        bv = np.roll(gray_s, -d, axis=0)
+        sd = np.maximum(np.minimum(lh, rh) - gray_s, np.minimum(uv, bv) - gray_s)
+        sl = np.maximum(gray_s - np.maximum(lh, rh), gray_s - np.maximum(uv, bv))
+
+        if d in (4, 7):
+            l_rg, r_rg = np.roll(c_rg, d, axis=1), np.roll(c_rg, -d, axis=1)
+            u_rg, b_rg = np.roll(c_rg, d, axis=0), np.roll(c_rg, -d, axis=0)
+            l_yb, r_yb = np.roll(c_yb, d, axis=1), np.roll(c_yb, -d, axis=1)
+            u_yb, b_yb = np.roll(c_yb, d, axis=0), np.roll(c_yb, -d, axis=0)
+
+            dl = np.abs(c_rg - l_rg) + np.abs(c_yb - l_yb)
+            dr = np.abs(c_rg - r_rg) + np.abs(c_yb - r_yb)
+            dlr = np.abs(l_rg - r_rg) + np.abs(l_yb - r_yb)
+            du = np.abs(c_rg - u_rg) + np.abs(c_yb - u_yb)
+            db = np.abs(c_rg - b_rg) + np.abs(c_yb - b_yb)
+            dub = np.abs(u_rg - b_rg) + np.abs(u_yb - b_yb)
+
+            mh = np.minimum(dl, dr)
+            mv = np.minimum(du, db)
+            ch = np.where((mh >= 30) & (dlr <= 0.40 * mh), mh - dlr, 0)
+            cv_ = np.where((mv >= 30) & (dub <= 0.40 * mv), mv - dub, 0)
+            sc = np.maximum(ch, cv_)
+            if d == 7:
+                wide_hit |= (sc > sym_chr + 4)
+            sym_chr = np.maximum(sym_chr, sc)
+
+        if d <= 5:
+            sym_dark = np.maximum(sym_dark, sd)
+            sym_light = np.maximum(sym_light, sl)
+        else:
+            # Escala d=7 en grises solo si supera con holgura a d=5 (cable muy cercano a 10-30 cm)
+            add7 = (sd >= 64) & (sd >= sym_dark + 18) & (gray_s >= 34)
+            wide_hit |= add7
+            sym_dark = np.where(add7, sd, sym_dark)
+
+    for arr in (sym_dark, sym_light, sym_chr):
+        arr[:, :8] = 0
+        arr[:, -8:] = 0
+        arr[:8, :] = 0
+        arr[-8:, :] = 0
+
+    mask_gray = (((sym_dark >= 48) & (gray_s <= 135)) | ((sym_light >= 58) & (gray_s >= 165)))
+    mask_chr = (sym_chr >= 28) & (gray_s >= 36) & (gray_s <= 195)
+    mask = (mask_gray | mask_chr).astype(np.uint8) * 255
+    score_map = np.maximum(np.maximum(sym_dark, sym_light), (sym_chr * 2).astype(np.int16))
+
+    # Cierre compacto 3x3: une micro-cortes sin fusionar patas de sillas vecinas
+    mask_c = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+    dist_t = cv2.distanceTransform(mask_c, cv2.DIST_L2, 3)
+
+    n_lbl, labels, stats, _ = cv2.connectedComponentsWithStats(mask_c)
+    min_span = int(0.18 * sh)
+    sx, sy = float(wf) / sw, float(hf) / sh
+    cands = []
+    wire_mask_small = np.zeros((sh, sw), dtype=np.uint8)
+
+    for i in range(1, n_lbl):
+        x, y, bw, bh, area = stats[i]
+        span = max(bw, bh)
+        if span < min_span or area < 35:
+            continue
+        comp_mask = (labels == i)
+        is_chr = float(np.mean(mask_chr[comp_mask] & (~mask_gray[comp_mask]))) > 0.45
+        r90 = float(np.percentile(dist_t[comp_mask], 90))
+        if r90 > (4.2 if is_chr else 3.2):
+            continue
+        p90_s = float(np.percentile(score_map[comp_mask], 90))
+        mean_s = float(np.mean(score_map[comp_mask]))
+        if p90_s < (76 if is_chr else 85) or mean_s < (54 if is_chr else 62):
+            continue
+
+        # 1) Rechazar mallas/sillas lejanas (permitiendo cables horizontales en U donde solo 1 eje supera 1.35)
+        sub = comp_mask[y:y + bh, x:x + bw].astype(np.int16)
+        runs_h = np.sum(np.abs(np.diff(np.pad(sub, ((0, 0), (1, 1))), axis=1)), axis=1) / 2.0
+        runs_v = np.sum(np.abs(np.diff(np.pad(sub, ((1, 1), (0, 0))), axis=0)), axis=0) / 2.0
+        mean_rh = float(np.mean(runs_h))
+        mean_rv = float(np.mean(runs_v))
+        max_runs = 2.6 if is_chr else 1.45
+        if mean_rh > max_runs and mean_rv > max_runs:
+            continue
+
+        # 2) Rechazar aberturas negras o sombras muertas sin luz (estantes/puertas abiertas)
+        if float(np.mean(gray[comp_mask])) < 28.0:
+            continue
+
+        # 3) Rechazar grietas, marcos y reflejos metálicos/pliegues entre dos superficies distintas
+        cy, cx = np.where(comp_mask)
+        lx = np.clip(cx - 8, 0, sw - 1)
+        rx = np.clip(cx + 8, 0, sw - 1)
+        flank_diff = float(np.mean(np.abs(small[cy, lx].astype(np.float32) - small[cy, rx].astype(np.float32))))
+        if flank_diff > 45.0:
+            continue
+        if flank_diff > 32.0 and float(np.mean(sym_light[comp_mask] >= 58)) > 0.50:
+            continue
+
+        # 4) Exigir curvatura orgánica de cable/rama (rechaza estantes, celulares de lado y pliegues rectos)
+        pts = np.column_stack([cx, cy]).astype(np.float32)
+        vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+        perp = np.abs(-vy * (pts[:, 0] - x0) + vx * (pts[:, 1] - y0))
+        line_p90 = float(np.percentile(perp, 90))
+
+        fx1, fy1 = int(x * sx), int(y * sy)
+        fx2, fy2 = min(wf - 1, int((x + bw) * sx)), min(hf - 1, int((y + bh) * sy))
+        min_curve = 2.80 if is_chr else 1.75
+        if human_bbox is not None and not is_chr:
+            hx1, hy1, hx2, hy2 = human_bbox
+            inter_w = max(0, min(fx2, hx2) - max(fx1, hx1))
+            inter_h = max(0, min(fy2, hy2) - max(fy1, hy1))
+            comp_area_px = max(1, (fx2 - fx1) * (fy2 - fy1))
+            if (inter_w * inter_h) / float(comp_area_px) > 0.70:
+                min_curve = 2.05
+        if line_p90 < min_curve:
+            continue
+
+        wire_mask_small[comp_mask] = 255
+        w_frac = float(np.mean(wide_hit[comp_mask]))
+        # Estimar cercanía según grosor aparente en imagen y escala activa (10-30 cm => ~0.40-0.54 m)
+        dist_m = float(np.clip(0.78 - 0.12 * (r90 - 1.2) - 0.24 * w_frac - (0.08 if is_chr else 0.0), 0.40, 0.72))
+        cx_256 = max(0, min(255, int(fx1 * 256.0 / wf)))
+        cy_256 = max(0, min(255, int(fy1 * 256.0 / hf)))
+        cw_256 = max(1, min(256 - cx_256, int((fx2 - fx1) * 256.0 / wf)))
+        ch_256 = max(1, min(256 - cy_256, int((fy2 - fy1) * 256.0 / hf)))
+        cands.append({
+            "bbox_frame": (fx1, fy1, fx2, fy2),
+            "rect_256": (cx_256, cy_256, cw_256, ch_256),
+            "dist_m": dist_m,
+            "score": float(span * p90_s),
+        })
+
+    # Rama fina sin desenfoque (d=2,3,5) para cables muy finos (1-1.5 px) horizontales o a 1.0-1.7 m
+    if not cands:
+        gray_raw = gray.astype(np.int16)
+        sym_thin = np.zeros_like(gray_raw)
+        for d in (2, 3, 5):
+            lh = np.roll(gray_raw, d, axis=1)
+            rh = np.roll(gray_raw, -d, axis=1)
+            uv = np.roll(gray_raw, d, axis=0)
+            bv = np.roll(gray_raw, -d, axis=0)
+            sym_thin = np.maximum(sym_thin, np.minimum(lh, rh) - gray_raw)
+            sym_thin = np.maximum(sym_thin, np.minimum(uv, bv) - gray_raw)
+        sym_thin[:, :8] = 0
+        sym_thin[:, -8:] = 0
+        sym_thin[:8, :] = 0
+        sym_thin[-8:, :] = 0
+
+        m_thin = ((sym_thin >= 34) & (gray_raw >= 60) & (gray_raw <= 145)).astype(np.uint8) * 255
+        mc_t = cv2.morphologyEx(m_thin, cv2.MORPH_CLOSE, np.ones((3, 3), np.uint8))
+        dt_t = cv2.distanceTransform(mc_t, cv2.DIST_L2, 3)
+        n_t, lbl_t, st_t, _ = cv2.connectedComponentsWithStats(mc_t)
+        for j in range(1, n_t):
+            x, y, bw, bh, area = st_t[j]
+            span = max(bw, bh)
+            if span < min_span or area < 28:
+                continue
+            comp_t = (lbl_t == j)
+            r90 = float(np.percentile(dt_t[comp_t], 90))
+            if r90 > 1.35:
+                continue
+            p90_t = float(np.percentile(sym_thin[comp_t], 90))
+            mean_t = float(np.mean(sym_thin[comp_t]))
+            if p90_t < 52 or mean_t < 42:
+                continue
+            sub = comp_t[y:y + bh, x:x + bw].astype(np.int16)
+            rh = float(np.mean(np.sum(np.abs(np.diff(np.pad(sub, ((0, 0), (1, 1))), axis=1)), axis=1) / 2.0))
+            rv = float(np.mean(np.sum(np.abs(np.diff(np.pad(sub, ((1, 1), (0, 0))), axis=0)), axis=0) / 2.0))
+            if rh > 1.25 or rv > 1.25:
+                continue
+            if float(np.mean(gray[comp_t])) < 75.0:
+                continue
+            cy, cx = np.where(comp_t)
+            lx = np.clip(cx - 8, 0, sw - 1)
+            rx = np.clip(cx + 8, 0, sw - 1)
+            uy = np.clip(cy - 8, 0, sh - 1)
+            by_c = np.clip(cy + 8, 0, sh - 1)
+            hflank = float(np.mean(np.abs(small[cy, lx].astype(np.float32) - small[cy, rx].astype(np.float32))))
+            vflank = float(np.mean(np.abs(small[uy, cx].astype(np.float32) - small[by_c, cx].astype(np.float32))))
+            if hflank > 20.0 or vflank > 20.0:
+                continue
+            pts = np.column_stack([cx, cy]).astype(np.float32)
+            vx, vy, x0, y0 = cv2.fitLine(pts, cv2.DIST_L2, 0, 0.01, 0.01).flatten()
+            perp = np.abs(-vy * (pts[:, 0] - x0) + vx * (pts[:, 1] - y0))
+            if float(np.percentile(perp, 90)) < 2.10:
+                continue
+            wire_mask_small[comp_t] = 255
+            fx1, fy1 = int(x * sx), int(y * sy)
+            fx2, fy2 = min(wf - 1, int((x + bw) * sx)), min(hf - 1, int((y + bh) * sy))
+            dist_m = float(np.clip(1.05 - 0.12 * (r90 - 0.9), 0.72, 1.05))
+            cx_256 = max(0, min(255, int(fx1 * 256.0 / wf)))
+            cy_256 = max(0, min(255, int(fy1 * 256.0 / hf)))
+            cw_256 = max(1, min(256 - cx_256, int((fx2 - fx1) * 256.0 / wf)))
+            ch_256 = max(1, min(256 - cy_256, int((fy2 - fy1) * 256.0 / hf)))
+            cands.append({
+                "bbox_frame": (fx1, fy1, fx2, fy2),
+                "rect_256": (cx_256, cy_256, cw_256, ch_256),
+                "dist_m": dist_m,
+                "score": float(span * p90_t),
+            })
+
+    if not cands:
+        return [], None
+
+    cands.sort(key=lambda c: c["score"], reverse=True)
+    wire_mask_256 = cv2.resize(wire_mask_small, (256, 256), interpolation=cv2.INTER_NEAREST) > 0
+    return cands, wire_mask_256
+
+
 # ==============================================================================
 # 4. MOTOR PRINCIPAL DE VISIÓN, NAVEGACIÓN Y DEMOSTRACIÓN
 # ==============================================================================
@@ -1113,7 +1334,12 @@ def main():
             if wait_cycles % 15 == 0 and bridge.packet_count == 0:
                 print(f"\n      [!] Recordatorio: RosettaDrone debe estar en 'START' enviando video a {local_ip}:5600.")
                 print("          Verifica que 'Enable video feed' esté ON y el dron DJI esté encendido y vinculado.\n")
-        print(f"\n    [OK] Flujo detectado ({bridge.packet_count} paquetes). Sincronizando decodificador en vivo...")
+        print(f"\n    [OK] Flujo detectado ({bridge.packet_count} paquetes). Esperando keyframe IDR limpio en vivo...")
+        t_idr = time.time()
+        while not bridge.first_real_idr_received and (time.time() - t_idr < 4.5):
+            time.sleep(0.05)
+        if not bridge.first_real_idr_received:
+            bridge.allow_non_idr = True
         bridge.start_bootstrap()
         reader = FreshFrameReader('udp://127.0.0.1:5601')
         print("    - Esperando primer fotograma descodificado del Air 2S...")
@@ -1127,6 +1353,10 @@ def main():
                 break
             time.sleep(0.05)
         bridge.stop_bootstrap()
+        # Vaciar buffer inicial para evitar fotogramas residuales del arranque
+        for _ in range(2):
+            time.sleep(0.03)
+            reader.read_latest()
         if not synced:
             print("    [!] AVISO: Flujo inicial recibido. El video se actualizará en vivo.")
     else:
@@ -1354,16 +1584,16 @@ def main():
             sec_right  = roi_band[:, int(w_d * 0.67):]
 
             # Función para mapear disparidad a distancia métrica estimada
-            # Percentil 92 con filtro Gaussiano 5x5 para filtrar ruido y fluctuaciones espurias
+            # Percentil 97 con filtro Gaussiano 3x3 para preservar obstáculos delgados
             def disp_to_meters(sub_arr, is_center=False, narrow_arr=None):
-                sub_clean = cv2.GaussianBlur(sub_arr, (5, 5), 0)
+                sub_clean = cv2.GaussianBlur(sub_arr, (3, 3), 0)
                 if is_center and narrow_arr is not None:
-                    narrow_clean = cv2.GaussianBlur(narrow_arr, (5, 5), 0)
-                    p_narrow = float(np.percentile(narrow_clean, 92.0))
-                    p_wide   = float(np.percentile(sub_clean, 92.0))
+                    narrow_clean = cv2.GaussianBlur(narrow_arr, (3, 3), 0)
+                    p_narrow = float(np.percentile(narrow_clean, 97.0))
+                    p_wide   = float(np.percentile(sub_clean, 97.0))
                     max_d    = max(p_narrow, p_wide)
                 else:
-                    max_d = float(np.percentile(sub_clean, 92.0))
+                    max_d = float(np.percentile(sub_clean, 97.0))
                 val_clean = min(1.0, max(0.0, max_d))
                 dist_m = 3.0 * (1.0 - val_clean) + 0.35
                 return max(0.35, min(5.0, dist_m))
@@ -1481,16 +1711,17 @@ def main():
                         fy2 = max(0, min(hf - 1, fy2))
                         ox_center = (fx1 + fx2) / 2.0
 
-                        # Obstruye la visión si su centro está frente al humano en la imagen
+                        # Obstruye la visión si su centro está frente al humano o en el corredor central
                         # y está físicamente más cerca que el humano por al menos 20 cm
                         obstructing = False
+                        in_center_corridor = (0.33 * wf <= ox_center <= 0.67 * wf)
                         if bbox is not None:
                             in_front_of_human = (bx1 - 15 <= ox_center <= bx2 + 15)
                             closer_than_human = (d_cand <= d_human_est - 0.20)
-                            if in_front_of_human and closer_than_human:
+                            if (in_front_of_human or in_center_corridor) and closer_than_human:
                                 obstructing = True
                         else:
-                            if abs(ox_center - (wf / 2.0)) < (wf * 0.18):
+                            if abs(ox_center - (wf / 2.0)) < (wf * 0.20):
                                 obstructing = True
 
                         score = (1.00 - d_cand) * 3.0 + aspect_ratio
@@ -1500,8 +1731,49 @@ def main():
                                 "bbox_frame": (fx1, fy1, fx2, fy2),
                                 "dist_m": d_cand,
                                 "rect_256": (cx_c, cy_c, cw_c, ch_c),
-                                "is_obstructing": obstructing
+                                "is_obstructing": obstructing,
+                                "label": "OBJETO DELGADO"
                             }
+
+            # Rama complementaria RGB para objetos muy delgados (< 1 cm) como cables o ramas
+            # que MiDaS 256x256 atenúa sobre fondos claros o contraluz:
+            wire_cands, wire_mask_256 = detect_thin_wire_rgb(frame_resized, depth_norm=depth_norm, human_bbox=bbox)
+            if wire_cands:
+                # Actualizar distancia de los sectores tocados por objetos delgados detectados
+                for wc in wire_cands:
+                    wx1, _, wx2, _ = wc["bbox_frame"]
+                    wd = wc["dist_m"]
+                    if wx1 < int(wf * 0.33):
+                        dist_left = min(dist_left, wd)
+                    if wx2 >= int(wf * 0.33) and wx1 <= int(wf * 0.67):
+                        dist_center = min(dist_center, wd)
+                    if wx2 > int(wf * 0.67):
+                        dist_right = min(dist_right, wd)
+                min_dist = min(dist_left, dist_center, dist_right)
+
+                if thin_obs_info is None:
+                    best_w = wire_cands[0]
+                    fx1, fy1, fx2, fy2 = best_w["bbox_frame"]
+                    ox_center = (fx1 + fx2) / 2.0
+                    in_center = (0.33 * wf <= ox_center <= 0.67 * wf)
+                    obstructing = False
+                    if bbox is not None:
+                        in_front = (bx1 - 15 <= ox_center <= bx2 + 15)
+                        if (in_front or in_center) and (best_w["dist_m"] <= d_human_est - 0.15):
+                            obstructing = True
+                    elif in_center:
+                        obstructing = True
+                    thin_obs_info = {
+                        "bbox_frame": best_w["bbox_frame"],
+                        "dist_m": best_w["dist_m"],
+                        "rect_256": best_w["rect_256"],
+                        "is_obstructing": obstructing,
+                        "label": "OBJETO DELGADO",
+                        "wire_mask_256": wire_mask_256,
+                        "extra_boxes": [c["bbox_frame"] for c in wire_cands[1:3]],
+                    }
+                else:
+                    thin_obs_info["wire_mask_256"] = wire_mask_256
 
             # Persistencia corta (0.20 s) para evitar retener detecciones obsoletas
             t_now_obs = time.time()
@@ -1824,11 +2096,14 @@ def main():
             if thin_obs_info is not None:
                 ox1, oy1, ox2, oy2 = thin_obs_info["bbox_frame"]
                 d_obs_m = thin_obs_info["dist_m"]
+                obs_tag = thin_obs_info.get("label", "OBJETO DELGADO")
                 # 1) Recuadro amarillo brillante (BGR: (0, 255, 255))
                 cv2.rectangle(left_view, (ox1, oy1), (ox2, oy2), (0, 255, 255), 3)
+                for ex1, ey1, ex2, ey2 in thin_obs_info.get("extra_boxes", []):
+                    cv2.rectangle(left_view, (ex1, ey1), (ex2, ey2), (0, 220, 255), 2)
 
-                # 2) Etiqueta de texto "OBSTACULO DELGADO" en amarillo con fondo negro
-                lbl_obs = f"OBSTACULO DELGADO ({d_obs_m:.2f}m)"
+                # 2) Etiqueta de texto en amarillo con fondo negro
+                lbl_obs = f"{obs_tag} ({d_obs_m:.2f}m)"
                 (tw, th), _ = cv2.getTextSize(lbl_obs, cv2.FONT_HERSHEY_SIMPLEX, 0.52, 2)
                 ly = max(th + 6, oy1 - 8)
                 cv2.rectangle(left_view, (ox1, ly - th - 4), (ox1 + tw + 6, ly + 4), (0, 0, 0), -1)
@@ -1903,22 +2178,25 @@ def main():
             # ------------------------------------------------------------------
             # PASO 5: Renderizado de la Vista Derecha (Profundidad + Obstáculo Delgado Brillante)
             # ------------------------------------------------------------------
-            depth_norm_vis = depth_norm.copy()
+            # Escalar brillo visual según cercanía real (min_dist): evita pintar amarillo/blanco
+            # objetos a >1 m cuando no hay obstáculos pegados a la cámara.
+            d_scene_cap = float(np.clip(1.08 - 0.30 * max(0.0, min_dist - 0.35), 0.55, 1.0))
+            depth_norm_vis = (np.clip(depth_norm, 0.0, 1.0) ** 1.40) * d_scene_cap
             if thin_obs_info is not None:
-                cx_o, cy_o, cw_o, ch_o = thin_obs_info["rect_256"]
-                # Poner brillante el obstáculo delgado en el mapa de profundidad:
-                pad_x = max(1, int(cw_o * 0.20))
-                pad_y = max(1, int(ch_o * 0.10))
-                rx1_256 = max(0, cx_o - pad_x)
-                ry1_256 = max(0, cy_o - pad_y)
-                rx2_256 = min(255, cx_o + cw_o + pad_x)
-                ry2_256 = min(255, cy_o + ch_o + pad_y)
-                # Boost de disparidad para que brille incandescente en el mapa de color
-                depth_norm_vis[ry1_256:ry2_256, rx1_256:rx2_256] = np.clip(
-                    depth_norm_vis[ry1_256:ry2_256, rx1_256:rx2_256] * 1.5 + 0.35, 0.0, 1.0
-                )
-                # Saturación al 100% de brillo (blanco/amarillo incandescente en colormap)
-                depth_norm_vis[cy_o:cy_o+ch_o, cx_o:cx_o+cw_o] = 1.0
+                d_obs_vis = float(thin_obs_info["dist_m"])
+                # Solo iluminar intenso en el mapa de profundidad cuando está demasiado cerca (<= 0.55 m);
+                # si está más lejos (> 0.55 m) se deja el mapa natural de MiDaS sin sobre-iluminarlo.
+                if d_obs_vis <= 0.55:
+                    target_glow = float(np.clip(0.92 + 0.08 * (0.55 - d_obs_vis) / 0.20, 0.90, 1.0))
+                    wmask = thin_obs_info.get("wire_mask_256")
+                    if wmask is not None:
+                        wmask_dil = cv2.dilate(wmask.astype(np.uint8) * 255, np.ones((3, 3), np.uint8)) > 0
+                        depth_norm_vis[wmask_dil] = np.maximum(depth_norm_vis[wmask_dil], target_glow)
+                    else:
+                        cx_o, cy_o, cw_o, ch_o = thin_obs_info["rect_256"]
+                        depth_norm_vis[cy_o:cy_o+ch_o, cx_o:cx_o+cw_o] = np.maximum(
+                            depth_norm_vis[cy_o:cy_o+ch_o, cx_o:cx_o+cw_o], target_glow
+                        )
 
             depth_uint8 = (depth_norm_vis * 255).astype(np.uint8)
             if depth_uint8.ndim == 3:
@@ -1969,8 +2247,9 @@ def main():
                 ry1_d = int(cy_o * float(hr) / 256.0)
                 rx2_d = int((cx_o + cw_o) * float(wr) / 256.0)
                 ry2_d = int((cy_o + ch_o) * float(hr) / 256.0)
+                obs_tag_d = thin_obs_info.get("label", "OBJETO DELGADO")
                 cv2.rectangle(right_view, (rx1_d, ry1_d), (rx2_d, ry2_d), (0, 255, 255), 2)
-                cv2.putText(right_view, f"OBSTACULO DELGADO ({thin_obs_info['dist_m']:.2f}m)",
+                cv2.putText(right_view, f"{obs_tag_d} ({thin_obs_info['dist_m']:.2f}m)",
                             (rx1_d, max(22, ry1_d - 6)), cv2.FONT_HERSHEY_SIMPLEX, 0.48, (0, 255, 255), 2)
 
             # Barra superior derecha
@@ -1988,7 +2267,8 @@ def main():
                             cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 0, 255), 2)
             elif thin_obs_info is not None and thin_obs_info["dist_m"] < OBSTACLE_THRESH:
                 escape_dir = "DERECHA >>" if dist_right >= dist_left else "<< IZQUIERDA"
-                cv2.putText(foot_right, f"OBSTACULO DELGADO ({thin_obs_info['dist_m']:.2f}m)! EVADIENDO: {escape_dir}", (12, 34),
+                obs_tag_f = thin_obs_info.get("label", "OBJETO DELGADO")
+                cv2.putText(foot_right, f"{obs_tag_f} ({thin_obs_info['dist_m']:.2f}m)! EVADIENDO: {escape_dir}", (12, 34),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.50, (0, 140, 255), 2)
             elif dist_center < OBSTACLE_THRESH:
                 escape_dir = "DERECHA >>" if dist_right >= dist_left else "<< IZQUIERDA"

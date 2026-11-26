@@ -480,3 +480,20 @@
   3. El sistema integró con total éxito la coexistencia de persecución del objetivo con la detección y evasión reactiva del obstáculo delgado.
   4. Fin de la jornada de pruebas de campo con validación empírica completada satisfactoriamente.
 
+
+## 20. Detector Multiescala de Objetos Delgados (< 1 cm / Cables Horizontales y Cercanos), Calibración de Brillo en Mapa de Profundidad y Arranque Limpio por IDR Real (26/11/2026)
+* **Hallazgos Reportados en Pruebas en Vivo (Cámara Web y DJI Air 2S vía RosettaDrone):**
+  1. **Pérdida de cables muy delgados (< 1 cm) y cables horizontales o muy cercanos:** MiDaS $256\times256$ atenuaba cables delgados sobre fondos claros (cortinas o armarios) o a 10 cm del lente en cables de color delante de ropa oscura; además, el filtro de cruces por fila descartaba cables sostenidos horizontalmente en forma de "U".
+  2. **Falsos positivos en escena de laboratorio:** Sillas oscuras lejanas, aberturas verticales entre puertas de estante, bordes rectos de un celular sostenido de lado y pliegues claros de ropa disparaban falsas detecciones.
+  3. **Sobre-iluminación artificial en mapa de profundidad y fotograma residual al iniciar:** `depth_norm_vis` se saturaba a `1.0` (amarillo/blanco incandescente) sin importar la distancia real del objeto, y el arranque de `RTPVideoBridge` inyectaba `test_seg.h264`, produciendo un fotograma fantasma al mezclarse con los primeros `P-frames` del dron.
+* **Soluciones Implementadas en `prototipo_completo_tesis.py`:**
+  1. **Restauración de métrica base MiDaS:** Cálculo por sector con filtro Gaussiano $(3,3)$ y percentil $97.0\%$ (`disp_to_meters`) y unificación de todas las etiquetas visuales a `OBJETO DELGADO`.
+  2. **Detector simétrico rápido multiescala y oponente de color (`detect_thin_wire_rgb`):**
+     * Escalas $d \in (3, 5, 7)$ en luminancia y canales oponentes de color ($R-G$, $Y-B$ a $d \in (4, 7)$) para detectar cables cercanos (incluidos cables de color a 10 cm sobre polo oscuro).
+     * Pasada fina sin desenfoque ($d \in (2, 3, 5)$) y relajación de cruces unidireccionales para capturar cables horizontales curvos en U (~1.0–1.7 m).
+     * Filtros geométricos y de uniformidad de flancos (`mean_rh`/`mean_rv`, intensidad mínima en sombra, diferencia entre flancos y curvatura mínima `line_p90` reforzada dentro de `human_bbox`) que descartan sillas lejanas, ranuras de estante, celulares de lado y pliegues de ropa.
+  3. **Brillo fiel a la cercanía en `depth_norm_vis`:** Escalamiento visual según `min_dist` y realce intenso ($\ge 0.90$) reservado únicamente a objetos muy cercanos ($\le 0.55\text{ m}$).
+  4. **Arranque RTP H.264 sin imagen fantasma (`RTPVideoBridge`):** Eliminación total de `test_seg.h264` y `test_raw.h264`; se descartan `P-frames` huérfanos hasta capturar el primer keyframe `IDR` real del DJI Air 2S (`first_real_idr_received`) y se vacía el búfer inicial tras sincronizar.
+* **Entregables de Tesis Actualizados:** Incorporación de la versión consolidada final `docs/Tesis_Final_UNI.docx`.
+
+

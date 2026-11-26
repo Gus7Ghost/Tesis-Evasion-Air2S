@@ -1,6 +1,6 @@
 {
-    "laptop_ip": "10.11.8.47",
-    "tablet_ip": "10.11.8.59",
+    "laptop_ip": "10.11.8.15",
+    "tablet_ip": "10.11.8.9",
     "mavlink_port": 19980,
     "video_port": 5600,
     "use_drone_video": true,

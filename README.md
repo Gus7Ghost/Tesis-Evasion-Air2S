@@ -1,40 +1,36 @@
-# Sistema Autónomo de Evasión de Postes y Árboles para DJI Air 2S 🚁
+# Sistema autónomo de evasión de obstáculos para DJI Air 2S
 
 [![Python 3.12](https://img.shields.io/badge/Python-3.12-blue.svg)](https://www.python.org/)
 [![MAVSDK](https://img.shields.io/badge/Protocol-MAVLink%20%2F%20MAVSDK-orange.svg)](https://mavsdk.mavlink.io/)
 [![OpenCV](https://img.shields.io/badge/Vision-OpenCV%204.10-green.svg)](https://opencv.org/)
 [![TensorFlow Lite](https://img.shields.io/badge/AI-MiDaS%20v2.1%20TFLite-red.svg)](https://www.tensorflow.org/lite)
-[![Status](https://img.shields.io/badge/Taller_Inv_Semana_07-Implementación_Incremental-purple.svg)]()
+[![Status](https://img.shields.io/badge/Taller_Inv_Semana_07-Implementacion_Incremental-purple.svg)]()
 
-Proyecto de Tesis de Ingeniería de Sistemas para la navegación reactiva, seguimiento de objetivos y evasión autónoma de obstáculos aéreos (postes de luz, cableado y árboles) en entornos urbanos densos mediante visión monocular y computación en el borde (*Edge Computing*).
+Proyecto de tesis en Ingeniería de Sistemas para navegación reactiva, seguimiento de personas y evasión autónoma de postes, cableado y árboles en entornos urbanos mediante visión monocular en laptop.
 
----
+## Documentación académica (Taller de Investigación - Glen Rodríguez)
 
-## 📑 Documentación Académica y Metodológica (Taller de Inv. - Glen Rodríguez)
+Documentos correspondientes al avance desde la Semana 07:
 
-En cumplimiento estricto con los lineamientos metodológicos de la **Semana 07 (Inicio de la Implementación)**, se dispone de la siguiente documentación detallada:
+* [Plan de implementación incremental](docs/PLAN_IMPLEMENTACION.md): descomposición por módulos (entradas, procesamiento, salidas), cronograma de tres hitos y métricas técnicas.
+* [Matriz de gestión de riesgos](docs/MATRIZ_RIESGOS.md): riesgos técnicos, metodológicos y de gestión según las diapositivas 5 a 8.
+* [Informe de pruebas y demostraciones (EXP-01 a EXP-06)](docs/INFORME_PRUEBAS_Y_DEMOSTRACIONES.md): registro de pruebas con parámetros de red (IP, puertos, pérdida de paquetes, FPS), latencias y mediciones de seguimiento y evasión.
+* Bitácoras de prototipos:
+  * [Prototipo v0.1](docs/prototipos/v0.1_README.md): pipeline base Sense-Plan-Act, normalización de tensores y VFH+.
+  * [Prototipo v0.2](docs/prototipos/v0.2_README.md): enlace físico con DJI Air 2S, RosettaDrone y MAVSDK, despegue en prueba y corrección de bloqueos WDAC/OpenCV.
+  * [Prototipo v0.3](docs/prototipos/v0.3_README.md): máquina de estados finitos (FSM), HUD, telemetría y diagnóstico RTSP.
+  * [Prototipo v1.0 (Semana 10)](docs/prototipos/v1.0_README.md): vuelo a 1.50 m, seguimiento de persona, evasión reactiva con MiDaS v2.1, freno de emergencia y arranque H.264 en 28 ms.
+* [Gráficos de validación (300 DPI) y métricas](docs/graficos_tesis/tabla_metricas_tesis.md): curvas de altitud, evasión lateral, guiñada y latencia de punta a punta.
 
-* 🗺️ **[Plan de Implementación Incremental](docs/PLAN_IMPLEMENTACION.md):** Descomposición modular estricta (Entradas, Procesamiento, Salidas), cronograma de 3 hitos de avance y métricas técnicas.
-* 🛡️ **[Matriz de Gestión de Riesgos y Mitigación](docs/MATRIZ_RIESGOS.md):** Análisis de riesgos técnicos, metodológicos, de gestión y cognitivos conforme a las diapositivas 5 a 8.
-* 📊 **[Informe Técnico de Pruebas y Demostraciones (EXP-01 a EXP-06)](docs/INFORME_PRUEBAS_Y_DEMOSTRACIONES.md):** Bitácora experimental exhaustiva con parámetros cuantitativos de red (IPs, puertos, pérdida de paquetes, FPS), latencias, métricas de seguimiento/evasión y lecciones aprendidas de ingeniería.
-* 📦 **Bitácoras de Prototipos por Versión:**
-  - **[Prototipo v0.1 (README)](docs/prototipos/v0.1_README.md):** Pipeline base *Sense-Plan-Act*, normalización de tensores y modelado VFH+.
-  - **[Prototipo v0.2 (README)](docs/prototipos/v0.2_README.md):** Acoplamiento físico Air 2S + RosettaDrone + MAVSDK, despegue automático y resolución de bloqueos WDAC/OpenCV.
-  - **[Prototipo v0.3 (README)](docs/prototipos/v0.3_README.md):** Máquina de Estados Finitos (FSM), HUD interactivo, telemetría y diagnósticos de red.
-  - **[Prototipo v1.0 Master (Semana 10)](docs/prototipos/v1.0_README.md):** Navegación autónoma a 1.50 m, persecución activa de personas, evasión reactiva con MiDaS v2.1, freno de emergencia dinámico y decodificador instantáneo H.264 (28 ms).
-* 📈 **[Gráficos de Validación a 300 DPI y Métricas](docs/graficos_tesis/tabla_metricas_tesis.md):** Curvas de convergencia de altitud, perfiles de evasión lateral, tracking angular yaw y latencia end-to-end.
+## Arquitectura del puente hardware-software
 
----
+Como el DJI Air 2S es cerrado y no ejecuta scripts propios a bordo, el sistema opera mediante un puente inalámbrico:
 
-## 🏗️ Arquitectura del Sistema (Puente Hardware-Software)
+1. **Dron DJI Air 2S:** transmite por enlace OcuSync hacia el control remoto.
+2. **Puente Android (RosettaDrone):** teléfono o tablet conectado por USB al control; traduce el SDK de DJI hacia MAVLink (`UDP 19980`) y retransmite video H.264 por RTSP (puerto `8554`).
+3. **Estación en tierra (laptop):** procesa el video en Python y envía comandos de velocidad en modo Offboard mediante MAVSDK.
 
-Dado que el **DJI Air 2S** es una plataforma cerrada que no admite la carga de scripts propios, se desarrolló una arquitectura de red inalámbrica en puente:
-
-1. **Plataforma Aérea:** Dron DJI Air 2S con transmisión por radio OcuSync hacia el control remoto físico.
-2. **Puente Móvil (Android):** Tablet/Teléfono conectado por USB al mando, ejecutando **RosettaDrone** para traducir el SDK nativo de DJI a paquetes universales **MAVLink (UDP 19980)** y video H.264 a **RTSP (puerto 8554)**.
-3. **Estación de Procesamiento (Laptop):** Computadora en tierra procesando en tiempo real el pipeline de IA y enviando vectores de velocidad en modo *Offboard* vía **MAVSDK**.
-
-```
+```text
 [DJI Air 2S] <== Radio OcuSync ==> [Control Remoto] <== USB ==> [Tablet RosettaDrone]
                                                                         ||
                                                               (Wi-Fi UDP / RTSP)
@@ -44,105 +40,96 @@ Dado que el **DJI Air 2S** es una plataforma cerrada que no admite la carga de s
                                                        (MiDaS + HOG + VFH+ + FSM)
 ```
 
----
-
-## 🧠 Pipeline de Procesamiento (Sense-Plan-Act)
+## Pipeline Sense-Plan-Act
 
 ```mermaid
 flowchart LR
-    A[Cámara RTSP\n& Telemetría UDP] --> B(Captura Desacoplada\nBuffer Cero)
-    B --> C{Percepción IA}
-    C -->|RGB| D[Rastreo de Persona\nOpenCV HOG]
+    A[Cámara RTSP\ny Telemetría UDP] --> B(Captura sin buffer)
+    B --> C{Percepción}
+    C -->|RGB| D[Rastreo de persona\nOpenCV HOG]
     C -->|RGB| E[Profundidad 3D\nMiDaS v2.1 TFLite]
-    E --> F[Histograma Polar 1D\nDensidad de Obstáculos]
-    D & F --> G[Planificador VFH+\nFunción de Costo]
-    G --> H[Máquina de Estados FSM\nSeguimiento / Evasión]
+    E --> F[Histograma polar 1D\nDensidad de obstáculos]
+    D & F --> G[Planificador VFH+\nFunción de costo]
+    G --> H[Máquina de estados FSM\nSeguimiento / Evasión]
     H --> I[Controlador Offboard\nVelocityBodyYawspeed]
-    H --> J[(Bitácora CSV\nLogs & Profiler)]
+    H --> J[(Bitácora CSV\nLogs y Profiler)]
 ```
 
-### Máquina de Estados Finitos (FSM)
-El dron implementa una FSM determinista para garantizar que el seguimiento de la persona se reanude fluidamente tras una maniobra de escape:
-* **`BUSQUEDA`:** Si la persona sale del campo de visión, el dron entra en espera o giro controlado.
-* **`SEGUIMIENTO`:** Condición nominal con camino frontal despejado; el dron se orienta y avanza hacia la persona.
-* **`EVASION`:** Se activa prioritariamente si la distancia mínima al obstáculo es menor a $1.5\text{ m}$ o si el ángulo VFH+ diverge $> 8^\circ$.
-* **`REANUDANDO`:** Transición suave post-evasión que realinea la cámara con el objetivo antes de volver a seguimiento nominal ($|\theta_{evasion} - \theta_{objetivo}| \le 3^\circ$).
+### Estados de la máquina (FSM)
 
----
+La transición entre seguimiento y escape corre en cuatro estados:
 
-## 📊 Matriz de Versiones y Prototipos con Código Fuente
+* `BUSQUEDA`: si la persona sale de cuadro, el dron espera o gira de forma controlada.
+* `SEGUIMIENTO`: cuando el frente está libre, orienta la guiñada hacia la persona y avanza.
+* `EVASION`: toma prioridad cuando la distancia mínima estimada cae por debajo de $1.5\text{ m}$ o si el ángulo VFH+ diverge más de $8^\circ$.
+* `REANUDANDO`: realinea la cámara con el objetivo después de esquivar hasta quedar en $|\theta_{evasion} - \theta_{objetivo}| \le 3^\circ$ antes de volver a seguimiento.
 
-Cada prototipo posee su propia carpeta con **código fuente ejecutable y su respectivo README**:
+## Versiones y prototipos
 
-| Versión | Hito / Descripción | Estado | Código Fuente y Documentación |
-| :---: | :--- | :---: | :---: |
-| **`v0.1`** | Diseño modular del pipeline, VFH+ inicial y corrección de disparidad monocular. | Completado | [📁 Ver Código y README v0.1](prototipos/v0.1/) |
-| **`v0.2`** | Integración física con DJI Air 2S, MAVSDK 3.17, bypass de WDAC con HOG y despegue probado. | Completado | [📁 Ver Código y README v0.2](prototipos/v0.2/) |
-| **`v0.3`** | Implementación de FSM, logging de métricas para tesis a 30 Hz y script de diagnóstico RTSP. | Completado | [📁 Ver Código y README v0.3](prototipos/v0.3/) |
-| **`v1.0`** | **Prototipo Completo:** Ascenso a 1.5m, persecución visual humana, evasión reactiva MiDaS, freno de seguridad y bootstrap H.264 instantáneo. | **Completado / Validado** | [📁 Ver Prototipo v1.0](prototipo_completo_tesis.py) \| [Manual](docs/prototipos/v1.0_README.md) |
+| Versión | Qué implementa | Estado | Enlaces |
+| :---: | :--- | :---: | :--- |
+| `v0.1` | Pipeline modular, VFH+ inicial y ajuste de disparidad monocular | Completado | [Código y README v0.1](prototipos/v0.1/) |
+| `v0.2` | Enlace real DJI Air 2S, MAVSDK 3.17, HOG frente a WDAC y primer despegue | Completado | [Código y README v0.2](prototipos/v0.2/) |
+| `v0.3` | FSM, registro de métricas a 30 Hz y prueba de flujo RTSP | Completado | [Código y README v0.3](prototipos/v0.3/) |
+| `v1.0` | Ascenso a 1.50 m, persecución humana, evasión MiDaS, freno de emergencia y bootstrap H.264 | Completado | [prototipo_completo_tesis.py](prototipo_completo_tesis.py) \| [Manual](docs/prototipos/v1.0_README.md) |
 
----
-
-## 🛠️ Reproducibilidad del Entorno
-
-Para replicar exactamente los experimentos y evitar conflictos de compatibilidad de librerías:
+## Instalación y ejecución
 
 ```bash
-# 1. Clonar el repositorio
 git clone https://github.com/Gus7Ghost/Tesis-Evasion-Air2S.git
 cd Tesis-Evasion-Air2S
-
-# 2. Crear y activar entorno virtual
 python -m venv venv
-# En Windows PowerShell:
+# Windows PowerShell:
 .\venv\Scripts\Activate.ps1
-
-# 3. Instalar dependencias congeladas
 pip install -r requirements.txt
 ```
 
-### Modelos requeridos en `/models`:
-- `midas_v21_small_256.tflite` (Colocar en la carpeta `models/`).
+Coloca el modelo `midas_v21_small_256.tflite` dentro de `models/` y revisa los puertos en `config.yaml`:
 
-### Configuración de Red en `config.yaml`:
 ```yaml
 network:
-  mavsdk_connection: "udp://:19980"           # Puerto donde RosettaDrone envía telemetría
-  video_stream_uri: "rtsp://192.168.43.54:8554/fpv" # IP de la Tablet con RosettaDrone
+  mavsdk_connection: "udp://:19980"
+  video_stream_uri: "rtsp://192.168.43.54:8554/fpv"
 ```
 
-### Ejecución de Prototipos:
-* **🚀 Prototipo Completo Maestro de Tesis (Vuelo Real con Motores Activos a 1.50 m):**
-  ```bash
-  python prototipo_completo_tesis.py --drone --fly
-  ```
-  *(Opcional: `--auto-takeoff` para despegue programado tras cuenta regresiva de 3 s)*
+Modos de ejecución de `prototipo_completo_tesis.py`:
 
-* **💻 Modo Seguro en Tierra (Cámara y Sensores Activos sin Encender Hélices):**
-  ```bash
-  python prototipo_completo_tesis.py --drone
-  ```
+* Vuelo real con motores a 1.50 m (opcional `--auto-takeoff` tras cuenta de 3 s):
 
-* **📹 Modo Simulación Local (Webcam de la Laptop):**
-  ```bash
-  python prototipo_completo_tesis.py --webcam
-  ```
+```bash
+python prototipo_completo_tesis.py --drone --fly
+```
 
-* **🎮 Teclas de Control Interactivo en Vuelo (Ventana OpenCV o Consola):**
-  - **`[T]`** : Despegue y ascenso automático controlado a 1.50 metros.
-  - **`[O]`** : Alternar modo *Offboard* (Ceder / Tomar control autónomo por IA).
-  - **`[ESPACIO]`** : **FRENO DE EMERGENCIA** / Hover instantáneo.
-  - **`[L]`** : Aterrizaje seguro inmediato.
-  - **`[Q]`** : Aterrizaje y salida ordenada del sistema.
+* Prueba en tierra sin encender hélices (cámara y sensores activos):
 
-### Herramientas de Análisis Científico y Gráficos:
-* **📊 Generación de Gráficos de Tesis a 300 DPI y Tabla de Métricas:**
-  ```bash
-  python generar_graficos_tesis.py
-  ```
-  *(Genera `docs/graficos_tesis/figura_1_convergencia_altitud_1.5m.png`, `figura_2_evasion_reactiva_obstaculos.png`, `figura_3_persecucion_humano_yaw.png` y `figura_4_rendimiento_fps_latencia.png`)*
+```bash
+python prototipo_completo_tesis.py --drone
+```
 
-* **📑 Generación de Informe Word APA 7 (Semana 10 - Fiabilidad y Validez):**
-  ```bash
-  python generar_informe_semana10_docx.py
-  ```
+* Simulación local usando la webcam de la laptop:
+
+```bash
+python prototipo_completo_tesis.py --webcam
+```
+
+Teclas disponibles durante la ejecución (consola o ventana OpenCV):
+
+* `[T]`: despegue y ascenso a 1.50 m.
+* `[O]`: activa o desactiva el control Offboard.
+* `[ESPACIO]`: freno de emergencia y hover.
+* `[L]`: aterrizaje inmediato.
+* `[Q]`: aterrizaje y salida del programa.
+
+## Scripts de análisis e informes
+
+* Gráficos de tesis a 300 DPI en `docs/graficos_tesis/`:
+
+```bash
+python generar_graficos_tesis.py
+```
+
+* Informe Word en formato APA 7 (Semana 10):
+
+```bash
+python generar_informe_semana10_docx.py
+```
